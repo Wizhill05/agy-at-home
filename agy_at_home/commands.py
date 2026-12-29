@@ -397,6 +397,7 @@ def cmd_status(argv: list[str]) -> int:
         acct = str(answers["account"])
         acct_src = "setup"
     model, model_src = _effective_setting("AGY_AT_HOME_MODEL", config.FALLBACK_MODEL)
+    effort, effort_src = _effective_setting("AGY_AT_HOME_EFFORT", "")
     connector, _ = _effective_setting("AGY_AT_HOME_CONNECTOR", "AGY at Home")
 
     data = {
@@ -428,6 +429,7 @@ def cmd_status(argv: list[str]) -> int:
         },
         "account": acct or None,
         "model": model,
+        "effort": effort or None,
         "connector": connector,
     }
 
@@ -476,6 +478,8 @@ def cmd_status(argv: list[str]) -> int:
     print(f"  Browser:    {br_str}")
     print(f"  Account:    {acct_str}")
     print(f"  Model:      {model} ({model_src})")
+    if effort:
+        print(f"  Effort:     {effort} ({effort_src})")
     print(f"  Connector:  {connector}")
     return 0
 
@@ -1078,6 +1082,13 @@ def cmd_config(argv: list[str]) -> int:
         if "\n" in value or "\r" in value:
             print("agy-at-home config: value cannot contain newlines", file=sys.stderr)
             return 2
+        if key == "AGY_AT_HOME_EFFORT":
+            norm = value.strip().lower()
+            if norm and norm not in config.VALID_EFFORTS:
+                choices = ", ".join(config.VALID_EFFORTS)
+                print(f"agy-at-home config: invalid effort {value!r} (choose {choices}, or empty)", file=sys.stderr)
+                return 2
+            value = norm
         config.set_config_value(key, value)
         print(f"{key}={value}")
         return 0
@@ -1280,9 +1291,9 @@ _COMPLETION_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
     "setup": ("--agent", "--status", "--json", "--from", "--restart", "--yes", "--tunnel", "--account", "--port"),
     "status": ("--json",),
     "doctor": ("--live",),
-    "ask": ("-C", "-m", "--model", "-c", "--continue", "--chat", "--window", "--timeout", "--account", "-q", "--quiet"),
+    "ask": ("-C", "-m", "--model", "-e", "--effort", "-c", "--continue", "--chat", "--window", "--timeout", "--account", "-q", "--quiet"),
     "acp": (),
-    "bridge": ("-C", "--model", "--task", "--new", "--window", "--timeout", "--account", "--probe", "--print-prompt", "--inbox-only"),
+    "bridge": ("-C", "--model", "--effort", "--task", "--new", "--window", "--timeout", "--account", "--probe", "--print-prompt", "--inbox-only"),
     "config": ("t3", "zed", "all", "set", "get", "unset", "list", "path", "edit"),
     "browser": ("show", "list", "use", "reset", "open", "restart", "stop", "--no-restart"),
     "account": ("show", "use", "reset"),

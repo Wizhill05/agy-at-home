@@ -99,6 +99,8 @@ def _cmd_ask(argv: list[str]) -> int:
     p.add_argument("-C", dest="cwd", default=".", help="project folder (default: current directory)")
     p.add_argument("-m", "--model", choices=config.VALID_MODELS, default=None,
                    help=f"model to use (default: {config.DEFAULT_MODEL}, or the continued session's model)")
+    p.add_argument("-e", "--effort", choices=config.VALID_EFFORTS, default=None,
+                   help="thinking level: low, medium, or high")
     p.add_argument("-c", "--continue", dest="cont", action="store_true",
                    help="continue the last ask session for this folder")
     p.add_argument("--chat", action="store_true", help="turn off Task mode")
@@ -148,9 +150,18 @@ def _cmd_ask(argv: list[str]) -> int:
             session = runner.Session.load(prev_sid, cwd)
     if session is None:
         sid = "agyh-" + uuid.uuid4().hex[:12]
-        session = runner.Session(id=sid, cwd=cwd, model=args.model or config.DEFAULT_MODEL, started=False)
-    elif args.model is not None:
-        session.model = args.model
+        session = runner.Session(
+            id=sid,
+            cwd=cwd,
+            model=args.model or config.DEFAULT_MODEL,
+            effort=args.effort or config.current_default_effort(),
+            started=False,
+        )
+    else:
+        if args.model is not None:
+            session.model = args.model
+        if args.effort is not None:
+            session.effort = args.effort
 
     session.task = not args.chat
     session.window = args.window
@@ -340,6 +351,7 @@ Options:
   -C DIR                project folder (default: current directory)
   -m, --model MODEL     model: best, deep, fast, auto, or code (default: AGY_AT_HOME_MODEL / best;
                         best = Neon on a paid plan, Auto otherwise, checked every chat)
+  -e, --effort LEVEL    thinking level: low, medium, or high (default: AGY_AT_HOME_EFFORT)
   -c, --continue        continue the last ask session for this folder
   --chat                turn off Task mode (Task mode is on by default)
   --window MIN          minutes to keep the chat open for follow-ups (default: 0)
@@ -387,6 +399,7 @@ agent-browser and exchanges questions/answers via .agy-at-home/ files.
 Options:
   -C DIR                project folder (default: current directory)
   --model MODEL         model: deep, fast, code, or auto
+  --effort LEVEL        thinking level: low, medium, or high
   --task                enable Task mode
   --new                 start a new chat even if a session is open
   --window MIN          keep chat open for MIN minutes (0 = one-shot)

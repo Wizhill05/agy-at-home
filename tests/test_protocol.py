@@ -190,9 +190,11 @@ class ProtocolTest(unittest.TestCase):
         a.rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "one"}]})
         a.rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "fail"}]})
         a.close()
-        closes = (self.tmp / "browser.log").read_text().splitlines()
-        self.assertEqual(len(closes), 2)
-        self.assertTrue(all(c.endswith("--pin-tab tab close") for c in closes))
+        lines = (self.tmp / "browser.log").read_text().splitlines()
+        tab_closes = [c for c in lines if c.endswith("--pin-tab tab close")]
+        daemon_closes = [c for c in lines if c.endswith(" close") and "--pin-tab" not in c]
+        self.assertEqual(len(tab_closes), 2)
+        self.assertEqual(len(daemon_closes), 2)
 
     def test_concurrent_sessions_only_see_their_own_tool_calls(self):
         seen = {}

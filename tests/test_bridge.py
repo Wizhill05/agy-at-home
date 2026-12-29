@@ -297,6 +297,9 @@ class FakeBrowser:
     def close_tabs(self) -> None:
         self.run("tab", "close", check=False)
 
+    def close_daemon(self) -> None:
+        self.daemon_closed = getattr(self, "daemon_closed", 0) + 1
+
     def run(self, *args: str, check: bool = True, timeout: int = 60) -> str:
         self.commands.append(args)
         if args[:2] == ("tab", "close"):
@@ -849,12 +852,14 @@ class BridgePlansAndErrorsTest(unittest.TestCase):
         self.assertEqual(info, {
             "account": "free@example.com",
             "modes": {"auto": True, "fast": False, "deep": False, "code": False},
+            "thinking_levels": [],
             "task_mode": False,
             "connector": True,
             "url_prefix": "https://gemini.google.com/u/2",
         })
         self.assertEqual(fb_free.mode, "Auto")
         self.assertEqual(fb_free.tab_closed, 1)
+        self.assertEqual(fb_free.daemon_closed, 1)
         self.assertFalse(fb_free.sent_enter)
 
         # Paid account via main(["--probe"]) prints JSON and restores Auto
@@ -878,6 +883,7 @@ class BridgePlansAndErrorsTest(unittest.TestCase):
         self.assertTrue(parsed["connector"])
         self.assertEqual(fb_paid.mode, "Auto")
         self.assertEqual(fb_paid.tab_closed, 1)
+        self.assertEqual(fb_paid.daemon_closed, 1)
 
         # Tab still closed if an error occurs mid-probe
         fb_err = FakeBrowser()
@@ -887,6 +893,7 @@ class BridgePlansAndErrorsTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bridge.probe_account()
         self.assertEqual(fb_err.tab_closed, 1)
+        self.assertEqual(fb_err.daemon_closed, 1)
 
     def test_newer_gemini_ui_selectors_in_start_chat_and_probe(self) -> None:
         for expected in (".ql-editor", "Ask Gemini", "Enter a prompt for Gemini", "Describe a task", "Describe task"):

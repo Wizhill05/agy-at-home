@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """agy-at-home bridge: hand a question or task about a folder on this computer to the Gemini web app.
 
-  agy-at-home bridge [-C DIR] [--model best|deep|fast|code|auto] [--task] [--new] [--window MIN]
+  agy-at-home bridge [-C DIR] [--model best|deep|fast|code|auto] [--effort low|medium|high] [--task] [--new] [--window MIN]
                      [--timeout SEC] [--account EMAIL] [--print-prompt] "question"
   agy-at-home bridge --probe [--account EMAIL]
   (--window 0 = one-shot: the model hands in one answer and stops, no follow-up loop)
@@ -25,6 +25,7 @@ Exit codes:
   8  MCP server or tunnel is down
 
 Settings (environment variables; all optional except the connector name if you renamed it):
+  AGY_AT_HOME_EFFORT             default thinking level (low, medium, or high; unset keeps UI choice)
   AGY_AT_HOME_ACCOUNT            Google account to use (also --account). If set, the command stops
                                  when the page shows a different account. If unset, the browser's
                                  default account is used.
@@ -93,6 +94,20 @@ MODELS = {
     "auto": "Auto",
 }
 _MODEL_ALIASES = {"neon": "deep", "hydrogen": "fast"}
+# Google web picker button can display the codename directly (e.g., "Neon", "Neon Medium").
+_MODEL_UI_NAMES = {
+    "deeper analysis": "neon",
+    "everyday help": "helium",
+    "code & complex work": "carbon",
+    "code and complex work": "carbon",
+}
+THINKING_LEVELS = {"low": "Low", "medium": "Medium", "high": "High"}
+_THINKING_SUFFIX_RE = re.compile(r"\s+(?:low|medium|high)$", re.I)
+
+
+def _default_effort() -> str | None:
+    raw = (os.environ.get("AGY_AT_HOME_EFFORT") or "").strip().lower()
+    return raw if raw in THINKING_LEVELS else None
 
 
 class BridgeError(RuntimeError):
@@ -571,6 +586,18 @@ class Browser:
         else:
             self.run("tab", "close", check=False)
 
+    def close_daemon(self) -> None:
+        """Stop this session's agent-browser daemon so background processes do not leak."""
+        if self.ardia:
+            return
+        cmd = [a for a in self.base if a != "--pin-tab"] + ["close"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, cwd="/tmp", env=_env())
+            if r.returncode != 0:
+                log(f"close_daemon returned {r.returncode}: {(r.stderr or r.stdout).strip()[:160]}")
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"close_daemon failed: {e}")
+
     def try_ref(self, pattern: str, tries: int = 2, delay: float = 0.5) -> str | None:
         for i in range(tries):
             m = re.search(pattern + r'[^\n]*?\bref=(e\d+)', self.run("snapshot", "-i"))
@@ -821,11 +848,28 @@ def _read_picker_mode(snap: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+def _strip_thinking_level(label: str) -> str:
+    """Strip a trailing thinking-level suffix (Low / Medium / High) from a picker label."""
+    return _THINKING_SUFFIX_RE.sub("", (label or "").strip())
+
+
+def _normalize_mode_label(label: str) -> str:
+    """Lowercase, strip trailing thinking-level suffix, and normalize '&' vs 'and'."""
+    s = _strip_thinking_level(label).lower()
+    return re.sub(r"\s*&\s*", " and ", s)
+
+
 def _mode_matches(current: str, want: str, alias: str | None = None) -> bool:
     if not current:
         return False
-    cur = current.lower()
-    return cur == want.lower() or (alias is not None and (cur == alias.lower() or cur.endswith(" " + alias.lower())))
+    cur = _normalize_mode_label(current)
+    w = _normalize_mode_label(want)
+    if cur == w:
+        return True
+    if alias is not None and (cur == alias.lower() or cur.endswith(" " + alias.lower())):
+        return True
+    ui_name = _MODEL_UI_NAMES.get(want.lower()) or _MODEL_UI_NAMES.get(w)
+    return bool(ui_name and (cur == ui_name or cur.endswith(" " + ui_name)))
 
 
 def _visible_dialog(br: Browser) -> dict | None:
@@ -942,12 +986,12 @@ _PICKED_LABEL: str | None = None   # the picker's label right after start_chat()
 
 def _warn_if_mode_switched(br: Browser, model: str) -> None:
     """Compare against the label we saw when we picked the mode (on paid accounts that's the model's
-    name, e.g. "Gemini Neon", not the mode's), so only a real switch is reported."""
+    name, e.g. "Gemini Neon", ignoring any trailing thinking-level suffix), so only a real switch is reported."""
     if not _PICKED_LABEL:
         return
     try:
         current = _read_picker_mode(br.run("snapshot", "-i", check=False))
-        if current and current.lower() != _PICKED_LABEL.lower():
+        if current and _strip_thinking_level(current).lower() != _strip_thinking_level(_PICKED_LABEL).lower():
             log(f"Gemini switched this chat to {current}")
     except Exception:
         pass
@@ -1315,6 +1359,98 @@ def find_task_toggle(br: Browser, account: str = "", wait_s: int | None = None) 
     return None
 
 
+def _close_mode_menu(br: Browser) -> None:
+    """Press Escape until nested mode/thinking menus are closed (up to 3 times)."""
+    for _ in range(3):
+        snap = br.run("snapshot", "-i", check=False)
+        if not re.search(r"\bmenuitem(?:radio)?\b", snap):
+            return
+        br.run("press", "Escape", check=False)
+        br.run("wait", "150", check=False)
+
+
+def _open_thinking_submenu(br: Browser) -> str | None:
+    """Open the mode picker and its 'Thinking level' submenu, returning the submenu snapshot or None."""
+    picker = br.try_ref(r'button "(?:Open mode picker|Selected model:)', tries=2, delay=0.3)
+    if not picker:
+        return None
+    br.run("click", picker)
+    br.run("wait", "300")
+    snap = br.run("snapshot", "-i", check=False)
+    tm = re.search(r'menuitem "Thinking level\b[^"]*"[^\n]*?\bref=(e\d+)', snap, re.I)
+    if not tm:
+        return None
+    br.run("click", "@" + tm.group(1))
+    opt_re = re.compile(r'menuitemradio "(?:Selected )?(?:Low|Medium|High)\b', re.I)
+    sub = ""
+    for _ in range(3):
+        br.run("wait", "250")
+        sub = br.run("snapshot", "-i", check=False)
+        if opt_re.search(sub):
+            return sub
+    return None
+
+
+def _select_thinking_level(br: Browser, effort: str) -> str | None:
+    """Select Thinking level (Low / Medium / High) inside the mode picker submenu.
+
+    Returns the selected UI label, or None if the current account/mode does not expose the submenu.
+    Raises PlanError if clicking the option triggers an upgrade modal.
+    """
+    want = THINKING_LEVELS.get((effort or "").strip().lower())
+    if not want:
+        raise PlanError(f"Unknown thinking effort {effort!r}; choose low, medium, or high.")
+    try:
+        sub = _open_thinking_submenu(br)
+        if not sub:
+            log(f"thinking: submenu not available on current mode/account; skipped {want}")
+            return None
+        pat = rf'menuitemradio "(Selected )?{re.escape(want)}\b[^"]*"[^\n]*?\bref=(e\d+)'
+        opt = re.search(pat, sub, re.I)
+        if not opt:
+            log(f"thinking: option {want!r} not found in submenu")
+            return None
+        if opt.group(1):
+            log(f"thinking: {want} (already selected)")
+            return want
+        br.run("click", "@" + opt.group(2))
+        for i in range(5):
+            br.run("wait", "250")
+            after = br.run("snapshot", "-i", check=False)
+            dlg = _visible_dialog(br)
+            is_upgrade, not_now_ref = _detect_upgrade_modal(after, dlg)
+            if is_upgrade:
+                _dismiss_upgrade_modal(br, not_now_ref)
+                raise PlanError(
+                    f'This Google account can\'t use thinking level "{want}": Gemini asks to upgrade.'
+                )
+            menu_open = bool(re.search(r"\bmenuitem(?:radio)?\b", after))
+            picked = _read_picker_mode(after)
+            if not menu_open and picked and want.lower() in picked.lower():
+                log(f"thinking: {want}")
+                return want
+            if not menu_open and i >= 2:
+                # Some UI states omit the thinking suffix from the picker button after selection.
+                log(f"thinking: {want}")
+                return want
+        log(f"thinking: {want} may not have applied (menu stayed open)")
+        return None
+    finally:
+        _close_mode_menu(br)
+
+
+def _probe_thinking_levels(br: Browser) -> list[str]:
+    """Read available Thinking level options without changing the current selection."""
+    try:
+        sub = _open_thinking_submenu(br)
+        if not sub:
+            return []
+        return [k for k, lbl in THINKING_LEVELS.items()
+                if re.search(rf'menuitemradio "(?:Selected )?{re.escape(lbl)}\b', sub, re.I)]
+    finally:
+        _close_mode_menu(br)
+
+
 def select_best_mode(br: Browser, account: str) -> str:
     """Model "best": Neon (Deeper analysis) on a paid plan, Auto otherwise. Tested at the start of each
     chat against the account that's signed in now, so a switch to another account (or a plan that
@@ -1376,7 +1512,8 @@ def _takes_front_tab(fn):
 
 @_takes_front_tab
 def start_chat(br: Browser, project: Path, qid: str, question: str, window: int, model: str | None,
-               task: bool = False, account: str = ACCOUNT, connector: str | None = None) -> str:
+               task: bool = False, account: str = ACCOUNT, connector: str | None = None,
+               effort: str | None = None) -> str:
     connector = connector or CONNECTOR
     ensure_browser()
     br.close_tabs()                                # the previous session's tab, if any
@@ -1387,6 +1524,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
     if account:
         log(f"account: {account}")
     global _PICKED_LABEL
+    _PICKED_LABEL = None
     if model == "best":
         _PICKED_LABEL = select_best_mode(br, shown_email or account)
     elif model:
@@ -1406,6 +1544,12 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
             )
         log(f"model: {current}")
         _PICKED_LABEL = current
+    if effort:
+        picked_effort = _select_thinking_level(br, effort)
+        if picked_effort:
+            updated = _read_picker_mode(br.run("snapshot", "-i", check=False))
+            if updated:
+                _PICKED_LABEL = updated
     if task:   # Task mode (the Chat/Task switch under the prompt box)
         task_btn = find_task_toggle(br, shown_email or account)
         if task_btn:
@@ -1460,11 +1604,12 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
     """Open Gemini for `account` in a new tab, inspect it, close the tab. Never sends a message.
     Pass `account=""` to inspect the profile's default account; `None` uses the configured ACCOUNT.
     Returns {"account": <email shown>, "modes": {"auto": True, "fast": bool, "deep": bool, "code": bool},
-             "task_mode": bool, "connector": bool, "url_prefix": "https://gemini.google.com/u/<n>"}"""
+             "thinking_levels": list[str], "task_mode": bool, "connector": bool,
+             "url_prefix": "https://gemini.google.com/u/<n>"}"""
     account = ACCOUNT if account is None else account
     connector = connector or CONNECTOR
     ensure_browser()
-    br = Browser(session="agyh-probe")
+    br = Browser(session=f"agyh-probe-{os.getpid()}")
     with _front_tab(br):
         br.open_tab(chat_url(account))
         try:
@@ -1476,6 +1621,7 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
             url_prefix = m_prefix.group(1) if m_prefix else "https://gemini.google.com"
 
             modes: dict[str, bool] = {"auto": True, "fast": False, "deep": False, "code": False}
+            thinking_levels: list[str] = []
             if br.try_ref(r'button "(?:Open mode picker|Selected model:)', tries=10, delay=1.0):
                 initial = _read_picker_mode(br.run("snapshot", "-i"))
                 labels: dict[str, str] = {}
@@ -1484,9 +1630,20 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
                     modes[key] = ok
                     if ok:
                         labels[key] = label
+                # Probe thinking levels while a paid mode is selected (Auto typically omits the submenu).
+                probe_mode = next((k for k in ("deep", "code", "fast") if modes[k]), None)
+                if probe_mode:
+                    _select_mode(br, MODELS[probe_mode])
+                    thinking_levels = _probe_thinking_levels(br)
+                else:
+                    thinking_levels = _probe_thinking_levels(br)
                 # Leave the picker as the user had it
-                back = next((k for k, lbl in labels.items() if lbl.lower() == initial.lower()), None)
-                back = back or next((k for k in MODELS if MODELS[k].lower() == initial.lower()), "auto")
+                initial_norm = _strip_thinking_level(initial).lower()
+                back = next(
+                    (k for k, lbl in labels.items() if _strip_thinking_level(lbl).lower() == initial_norm),
+                    None,
+                )
+                back = back or next((k for k in MODELS if MODELS[k].lower() == initial_norm), "auto")
                 _select_mode(br, MODELS[back])
 
             # Setup reports this once, so give the switch the full wait even if we've seen no Task mode before
@@ -1505,12 +1662,15 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
             return {
                 "account": shown_account,
                 "modes": modes,
+                "thinking_levels": thinking_levels,
                 "task_mode": task_mode,
                 "connector": has_connector,
                 "url_prefix": url_prefix,
             }
         finally:
             br.close_tabs()
+            if hasattr(br, "close_daemon"):
+                br.close_daemon()
 
 
 # ---------------------------------------------------------------- main
@@ -1526,6 +1686,8 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--new", action="store_true", help="always start a new chat")
     ap.add_argument("--inbox-only", action="store_true",
                     help="never touch the browser: queue for the open session, fail (exit 4) if there is none")
+    ap.add_argument("--effort", choices=list(THINKING_LEVELS), default=_default_effort(),
+                    help="thinking level in the mode picker submenu: low, medium, or high")
     ap.add_argument("--task", action="store_true", help="start new chats in Task mode instead of Chat")
     ap.add_argument("--window", type=int, default=10, help="minutes a new session keeps taking questions (default 10)")
     ap.add_argument("--timeout", type=int, default=900, help="seconds to wait for the answer (default 900)")
@@ -1599,7 +1761,7 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
     if fresh:
         log(f"{qid}: opening a new chat for {project}")
-        url = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account)
+        url = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account, effort=a.effort)
         with locked(project):
             st = load(project)
             st["session"]["chat"] = url
@@ -1679,7 +1841,7 @@ def _main(argv: list[str] | None = None) -> int:
                         new_session(st, qid)
                         save(project, st)
                     log(f"{qid}: the session has ended; opening a new chat")
-                    url = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account)
+                    url = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account, effort=a.effort)
                     with locked(project):
                         st = load(project)
                         st["session"]["chat"] = url

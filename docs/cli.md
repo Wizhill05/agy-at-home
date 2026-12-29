@@ -125,6 +125,7 @@ Asks Gemini a question about a folder on this machine. The final answer goes to 
 
 - `-C DIR`: project folder (default: current directory).
 - `-m`, `--model best|deep|fast|auto|code`: model to use (default: `AGY_AT_HOME_MODEL` or `best`: Neon on a paid plan, Auto otherwise).
+- `-e`, `--effort low|medium|high`: thinking level in the mode picker submenu (default: `AGY_AT_HOME_EFFORT`; leave unset to keep the web app's selection).
 - `-c`, `--continue`: continue the last `ask` session for this folder.
 - `--chat`: turn off Task mode (Task mode is on by default).
 - `--window MIN`: keep one chat open for `MIN` minutes (default: `0`).
@@ -176,7 +177,7 @@ agy-at-home bridge --probe [--account EMAIL]
 
 Runs the low-level browser bridge (`agy_at_home/bridge.py`) directly.
 
-**Options:** `-C DIR`, `--model best|deep|fast|code|auto`, `--task`, `--new`, `--window MIN`, `--timeout SEC`, `--account EMAIL`, `--probe`, `--print-prompt`, `--inbox-only`.
+**Options:** `-C DIR`, `--model best|deep|fast|code|auto`, `--effort low|medium|high`, `--task`, `--new`, `--window MIN`, `--timeout SEC`, `--account EMAIL`, `--probe`, `--print-prompt`, `--inbox-only`.
 
 **Examples:**
 

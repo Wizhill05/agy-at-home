@@ -64,7 +64,15 @@ fi
 
 PY=/usr/bin/python3
 if ! "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
-  echo "AGY at Home needs /usr/bin/python3 version 3.10 or newer (found: $("$PY" --version 2>&1 || echo none))." >&2
+  for cand in /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 /usr/bin/python3.11 /usr/bin/python3.10; do
+    if [ -x "$cand" ] && "$cand" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+      PY="$cand"
+      break
+    fi
+  done
+fi
+if ! "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+  echo "AGY at Home needs Python 3.10 or newer (found: $("$PY" --version 2>&1 || echo none))." >&2
   exit 1
 fi
 
@@ -134,8 +142,28 @@ $SUDO install -d $OWN -m 755 "$LIB" "$BIN"
 $SUDO rm -rf "$STAGE_PKG"
 $SUDO install -d $OWN -m 755 "$STAGE_PKG"
 
+rewrite_shebang() {
+  src="$1"
+  dst="$2"
+  mode="$3"
+  if [ "$PY" != "/usr/bin/python3" ]; then
+    escaped_py="$(printf '%s' "$PY" | sed 's/[\\|&]/\\&/g')"
+    tmp_sb="${TMPDIR:-/tmp}/agy-sb.$$"
+    sed "1s|^#!/usr/bin/python3 -I$|#!$escaped_py -I|" "$src" > "$tmp_sb"
+    $SUDO install $OWN -m "$mode" "$tmp_sb" "$dst"
+    rm -f "$tmp_sb"
+  else
+    $SUDO install $OWN -m "$mode" "$src" "$dst"
+  fi
+}
+
 for f in agy_at_home/*.py; do
-  $SUDO install $OWN -m 644 "$f" "$STAGE_PKG/$(basename "$f")"
+  dst="$STAGE_PKG/$(basename "$f")"
+  if [ "$(basename "$f")" = "bridge.py" ]; then
+    rewrite_shebang "$f" "$dst" 644
+  else
+    $SUDO install $OWN -m 644 "$f" "$dst"
+  fi
 done
 
 if [ -d "$LIB/agy_at_home" ]; then
@@ -148,7 +176,7 @@ fi
 
 for f in bin/agy-at-home bin/agy-at-home-inbox; do
   base="$(basename "$f")"
-  $SUDO install $OWN -m 755 "$f" "$BIN/$base$STAGE_BIN_SUFFIX"
+  rewrite_shebang "$f" "$BIN/$base$STAGE_BIN_SUFFIX" 755
   $SUDO mv -f "$BIN/$base$STAGE_BIN_SUFFIX" "$BIN/$base"
 done
 

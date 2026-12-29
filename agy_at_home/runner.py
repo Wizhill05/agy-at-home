@@ -22,7 +22,7 @@ EXIT_HINTS = {
     7: "usage limit reached",
     8: "MCP server or tunnel is down",
 }
-SAVED = ("cwd", "model", "started", "chat", "qids")
+SAVED = ("cwd", "model", "effort", "started", "chat", "qids")
 HISTORY_KEEP = 6
 SCOPE_NOTE = (
     "(Follow this question's own instructions about changing files; they replace any "
@@ -100,12 +100,14 @@ class Session:
         window: str | None = None,
         timeout: str | None = None,
         account: str | None = None,
+        effort: str | None = None,
     ) -> None:
         if not valid_sid(id):
             raise ValueError(f"invalid session id: {id!r}")
         self.id = id
         self.cwd = normalize_cwd(cwd) or os.getcwd()
         self.model = model or config.DEFAULT_MODEL
+        self.effort = effort
         self.started = started
         self.chat = chat
         self.qids: list[str] = list(qids or [])
@@ -135,10 +137,15 @@ class Session:
         except (OSError, ValueError):
             data = {"cwd": cwd, "model": config.current_default_model(), "started": True}  # loaded => it ran before
         resolved_cwd = normalize_cwd(cwd) or normalize_cwd(data.get("cwd")) or os.getcwd()
+        raw_effort = data.get("effort")
+        effort = raw_effort.strip().lower() if isinstance(raw_effort, str) else None
+        if effort not in config.VALID_EFFORTS:
+            effort = None
         return cls(
             id=sid,
             cwd=resolved_cwd,
             model=data.get("model") or config.current_default_model(),
+            effort=effort,
             started=bool(data.get("started", False)),
             chat=data.get("chat"),
             qids=data.get("qids") or [],
@@ -178,35 +185,68 @@ def history_note(session: Session) -> str:
 
 def close_tab(session: Session) -> None:
     """Close the browser tab this turn opened (one-shot mode), so tabs don't pile up."""
-    env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
     current = config.child_env()          # the settings as they are now, like the bridge run got them
+    env = {k: v for k, v in current.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
     if (current.get("AGY_AT_HOME_DRIVER") or "").strip().lower() == "ardia":
         _close_ardia_tabs(session, current)
         return
     m = re.search(r"/app/([0-9a-f]+)", session.chat or "")
+    cdp_port = (current.get("AGY_AT_HOME_CDP_PORT") or str(config.CDP_PORT)).strip()
+    try:
+        agent_browser = shlex.split(current.get("AGY_AT_HOME_AGENT_BROWSER") or "") or config.AGENT_BROWSER
+    except ValueError:
+        agent_browser = config.AGENT_BROWSER
+    closed_all = False
     if m:
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            base = f"http://127.0.0.1:{config.CDP_PORT}/json"
+            base = f"http://127.0.0.1:{cdp_port}/json"
             tabs = json.load(opener.open(f"{base}/list", timeout=3))
             hits = [t for t in tabs if t.get("type") == "page" and f"/app/{m.group(1)}" in t.get("url", "")]
             for t in hits:
                 opener.open(f"{base}/close/{t['id']}", timeout=3).read()
             if hits:
+                closed_all = True
                 config.debug(f"closed {len(hits)} tab(s) for {m.group(0)}")
-                return
         except (OSError, ValueError) as e:
             config.debug(f"close tab via CDP: {e}")
-    # No chat id yet (failed or cancelled early): close the bridge's pinned tab for this folder.
     bsess = _browser_session(Path(session.cwd))
+    if not closed_all:
+        # No chat id yet, or CDP close failed: close the bridge's pinned tab for this folder.
+        try:
+            subprocess.run(
+                [*agent_browser, "--session", bsess, "--cdp", cdp_port, "--pin-tab", "tab", "close"],
+                capture_output=True, timeout=30, cwd="/tmp", env=env,
+            )
+            config.debug(f"closed pinned tab of {bsess}")
+        except (OSError, subprocess.SubprocessError) as e:
+            config.debug(f"close tab via agent-browser: {e}")
+    # Stop the per-session agent-browser daemon only when no other active turn shares this cwd.
+    target_cwd = os.path.realpath(session.cwd)
+    shared = False
     try:
-        subprocess.run(
-            [*config.AGENT_BROWSER, "--session", bsess, "--cdp", str(config.CDP_PORT), "--pin-tab", "tab", "close"],
-            capture_output=True, timeout=30, cwd="/tmp", env=env,
-        )
-        config.debug(f"closed pinned tab of {bsess}")
-    except (OSError, subprocess.SubprocessError) as e:
-        config.debug(f"close tab via agent-browser: {e}")
+        if config.ACTIVE_DIR.is_dir():
+            for marker in config.ACTIVE_DIR.iterdir():
+                if marker.name == session.run_key:
+                    continue
+                try:
+                    other_cwd = marker.read_text().strip()
+                except OSError:
+                    continue
+                if other_cwd and os.path.realpath(other_cwd) == target_cwd:
+                    shared = True
+                    break
+    except OSError:
+        shared = False
+    if not shared:
+        try:
+            subprocess.run(
+                [*agent_browser, "--session", bsess, "--cdp", cdp_port, "close"],
+                capture_output=True, timeout=10, cwd="/tmp", env=env,
+            )
+            config.debug(f"closed agent-browser daemon {bsess}")
+        except (OSError, subprocess.SubprocessError) as e:
+            config.debug(f"close daemon via agent-browser: {e}")
 
 
 def _close_ardia_tabs(session: Session, env: dict[str, str]) -> None:
@@ -331,6 +371,9 @@ async def run_turn(session: Session, text: str, sink: Sink) -> str:
     timeout = str(session.timeout) if session.timeout is not None else config.TIMEOUT
 
     argv = [*config.BRIDGE_CMD, "-C", session.cwd, "--model", session.model]
+    effort = session.effort or config.current_default_effort()
+    if effort:
+        argv.extend(["--effort", effort])
     if session.task:
         argv.append("--task")
     argv.extend(["--window", window, "--timeout", timeout])
