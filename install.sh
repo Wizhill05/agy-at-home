@@ -117,6 +117,7 @@ STAGE_PKG="$LIB/agy_at_home.new.$$"
 OLD_PKG="$LIB/agy_at_home.old.$$"
 STAGE_BIN_SUFFIX=".new.$$"
 CONF_TMP=""
+TMP_SB=""
 
 cleanup() {
   if [ -n "${STAGE_PKG:-}" ] && [ -e "$STAGE_PKG" ]; then
@@ -133,6 +134,9 @@ cleanup() {
   if [ -n "${CONF_TMP:-}" ] && [ -e "$CONF_TMP" ]; then
     rm -f "$CONF_TMP" 2>/dev/null || true
   fi
+  if [ -n "${TMP_SB:-}" ] && [ -e "$TMP_SB" ]; then
+    rm -f "$TMP_SB" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -146,12 +150,15 @@ rewrite_shebang() {
   src="$1"
   dst="$2"
   mode="$3"
-  if [ "$PY" != "/usr/bin/python3" ]; then
-    escaped_py="$(printf '%s' "$PY" | sed 's/[\\|&]/\\&/g')"
-    tmp_sb="${TMPDIR:-/tmp}/agy-sb.$$"
-    sed "1s|^#!/usr/bin/python3 -I$|#!$escaped_py -I|" "$src" > "$tmp_sb"
-    $SUDO install $OWN -m "$mode" "$tmp_sb" "$dst"
-    rm -f "$tmp_sb"
+  if [ "$PY" != "/usr/bin/python3" ] && [ "$(sed -n '1p' "$src")" = "#!/usr/bin/python3 -I" ]; then
+    TMP_SB="$(mktemp "${TMPDIR:-/tmp}/agy-sb.XXXXXX")"
+    {
+      printf '#!%s -I\n' "$PY"
+      sed '1d' "$src"
+    } > "$TMP_SB"
+    $SUDO install $OWN -m "$mode" "$TMP_SB" "$dst"
+    rm -f "$TMP_SB"
+    TMP_SB=""
   else
     $SUDO install $OWN -m "$mode" "$src" "$dst"
   fi

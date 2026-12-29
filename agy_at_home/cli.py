@@ -153,7 +153,7 @@ def _cmd_ask(argv: list[str]) -> int:
         session = runner.Session(
             id=sid,
             cwd=cwd,
-            model=args.model or config.DEFAULT_MODEL,
+            model=args.model or config.current_default_model(),
             effort=args.effort or config.current_default_effort(),
             started=False,
         )
@@ -170,30 +170,38 @@ def _cmd_ask(argv: list[str]) -> int:
 
     sink = TerminalSink(quiet=args.quiet)
 
-    async def _run_with_sigint() -> str:
+    async def _run_with_signals() -> str:
         loop = asyncio.get_running_loop()
-        interrupted = False
+        interrupted_sig: int | None = None
 
-        def _on_sigint() -> None:
-            nonlocal interrupted
-            interrupted = True
-            runner.cancel(session)
+        def _make_handler(sig: int):
+            def _on_sig() -> None:
+                nonlocal interrupted_sig
+                interrupted_sig = sig
+                runner.cancel(session)
+            return _on_sig
 
-        try:
-            loop.add_signal_handler(signal.SIGINT, _on_sigint)
-        except NotImplementedError:
-            pass
-        try:
-            res = await runner.run_turn(session, text, sink)
-            return "cancelled" if interrupted else res
-        finally:
+        installed: list[int] = []
+        for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                loop.remove_signal_handler(signal.SIGINT)
+                loop.add_signal_handler(sig, _make_handler(sig))
+                installed.append(sig)
             except NotImplementedError:
                 pass
+        try:
+            res = await runner.run_turn(session, text, sink)
+            if interrupted_sig == signal.SIGTERM:
+                return "terminated"
+            return "cancelled" if interrupted_sig is not None else res
+        finally:
+            for sig in installed:
+                try:
+                    loop.remove_signal_handler(sig)
+                except NotImplementedError:
+                    pass
 
     try:
-        stop_reason = asyncio.run(_run_with_sigint())
+        stop_reason = asyncio.run(_run_with_signals())
     except KeyboardInterrupt:
         runner.cancel(session)
         runner.close_tab(session)
@@ -201,6 +209,8 @@ def _cmd_ask(argv: list[str]) -> int:
 
     if stop_reason == "cancelled":
         return 130
+    if stop_reason == "terminated":
+        return 143
     if sink.exit_code == 0:
         config.write_private(last_file, session.id)
     return sink.exit_code
@@ -307,7 +317,7 @@ HELP_STATUS = """Usage:
 
 Show a fast one-screen overview of AGY at Home: version, setup progress, MCP server
 unit and local health, public URL and tunnel state, browser, Google account, model,
-and connector name. Never makes a live Gemini call and never asks for sudo.
+effort, and connector name. Never makes a live Gemini call and never asks for sudo.
 
 Options:
   --json    output machine-readable JSON (for scripts and coding agents)

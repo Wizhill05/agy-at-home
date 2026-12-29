@@ -102,7 +102,14 @@ _MODEL_UI_NAMES = {
     "code and complex work": "carbon",
 }
 THINKING_LEVELS = {"low": "Low", "medium": "Medium", "high": "High"}
-_THINKING_SUFFIX_RE = re.compile(r"\s+(?:low|medium|high)$", re.I)
+_THINKING_SUFFIX_RE = re.compile(r"(?:[,\s·]+(low|medium|high)|\s*\((low|medium|high)\))$", re.I)
+
+
+def _extract_thinking_level(label: str) -> str | None:
+    m = _THINKING_SUFFIX_RE.search((label or "").strip())
+    if not m:
+        return None
+    return (m.group(1) or m.group(2)).lower()
 
 
 def _default_effort() -> str | None:
@@ -927,7 +934,8 @@ def _select_mode(br: Browser, want: str, alias: str | None = None) -> tuple[bool
     # and the menu item carries it after the mode label ("Deeper analysis 4 Neon"): accept either.
     item = re.search(rf'menuitemradio "(?:Selected )?{re.escape(want)}\b([^"]*)"[^\n]*?\bref=(e\d+)',
                      br.run("snapshot", "-i"), re.I)
-    codename = item.group(1).split()[-1] if item and item.group(1).split() else None
+    codename_parts = _strip_thinking_level(item.group(1)).split() if item else []
+    codename = codename_parts[-1] if codename_parts else None
     if codename and codename.lower() != want.lower():
         alias = codename
     try:
@@ -991,7 +999,7 @@ def _warn_if_mode_switched(br: Browser, model: str) -> None:
         return
     try:
         current = _read_picker_mode(br.run("snapshot", "-i", check=False))
-        if current and _strip_thinking_level(current).lower() != _strip_thinking_level(_PICKED_LABEL).lower():
+        if current and _normalize_mode_label(current) != _normalize_mode_label(_PICKED_LABEL):
             log(f"Gemini switched this chat to {current}")
     except Exception:
         pass
@@ -1371,16 +1379,25 @@ def _close_mode_menu(br: Browser) -> None:
 
 def _open_thinking_submenu(br: Browser) -> str | None:
     """Open the mode picker and its 'Thinking level' submenu, returning the submenu snapshot or None."""
+    _close_mode_menu(br)
     picker = br.try_ref(r'button "(?:Open mode picker|Selected model:)', tries=2, delay=0.3)
     if not picker:
         return None
-    br.run("click", picker)
+    try:
+        br.run("click", picker)
+    except RuntimeError as e:
+        log(f"thinking: failed to open mode picker ({e})")
+        return None
     br.run("wait", "300")
     snap = br.run("snapshot", "-i", check=False)
     tm = re.search(r'menuitem "Thinking level\b[^"]*"[^\n]*?\bref=(e\d+)', snap, re.I)
     if not tm:
         return None
-    br.run("click", "@" + tm.group(1))
+    try:
+        br.run("click", "@" + tm.group(1))
+    except RuntimeError as e:
+        log(f"thinking: failed to open Thinking level submenu ({e})")
+        return None
     opt_re = re.compile(r'menuitemradio "(?:Selected )?(?:Low|Medium|High)\b', re.I)
     sub = ""
     for _ in range(3):
@@ -1413,7 +1430,12 @@ def _select_thinking_level(br: Browser, effort: str) -> str | None:
         if opt.group(1):
             log(f"thinking: {want} (already selected)")
             return want
-        br.run("click", "@" + opt.group(2))
+        try:
+            br.run("click", "@" + opt.group(2))
+        except RuntimeError as e:
+            log(f"thinking: failed to click {want!r} ({e})")
+            return None
+        want_re = re.compile(rf"\b{re.escape(want)}\b", re.I)
         for i in range(5):
             br.run("wait", "250")
             after = br.run("snapshot", "-i", check=False)
@@ -1426,10 +1448,14 @@ def _select_thinking_level(br: Browser, effort: str) -> str | None:
                 )
             menu_open = bool(re.search(r"\bmenuitem(?:radio)?\b", after))
             picked = _read_picker_mode(after)
-            if not menu_open and picked and want.lower() in picked.lower():
+            if not menu_open and picked and want_re.search(picked):
                 log(f"thinking: {want}")
                 return want
             if not menu_open and i >= 2:
+                shown_level = _extract_thinking_level(picked)
+                if shown_level and shown_level != want.lower():
+                    log(f"thinking: {want} did not apply (picker shows {picked!r})")
+                    return None
                 # Some UI states omit the thinking suffix from the picker button after selection.
                 log(f"thinking: {want}")
                 return want
@@ -1633,17 +1659,21 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
                 # Probe thinking levels while a paid mode is selected (Auto typically omits the submenu).
                 probe_mode = next((k for k in ("deep", "code", "fast") if modes[k]), None)
                 if probe_mode:
-                    _select_mode(br, MODELS[probe_mode])
-                    thinking_levels = _probe_thinking_levels(br)
+                    switched, _, _ = _select_mode(br, MODELS[probe_mode])
+                    if switched:
+                        thinking_levels = _probe_thinking_levels(br)
                 else:
                     thinking_levels = _probe_thinking_levels(br)
                 # Leave the picker as the user had it
-                initial_norm = _strip_thinking_level(initial).lower()
                 back = next(
-                    (k for k, lbl in labels.items() if _strip_thinking_level(lbl).lower() == initial_norm),
+                    (k for k in MODELS if _mode_matches(initial, MODELS[k])),
                     None,
                 )
-                back = back or next((k for k in MODELS if MODELS[k].lower() == initial_norm), "auto")
+                back = back or next(
+                    (k for k, lbl in labels.items()
+                     if _normalize_mode_label(lbl) == _normalize_mode_label(initial)),
+                    "auto",
+                )
                 _select_mode(br, MODELS[back])
 
             # Setup reports this once, so give the switch the full wait even if we've seen no Task mode before
@@ -1668,9 +1698,11 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
                 "url_prefix": url_prefix,
             }
         finally:
-            br.close_tabs()
-            if hasattr(br, "close_daemon"):
-                br.close_daemon()
+            try:
+                br.close_tabs()
+            finally:
+                if hasattr(br, "close_daemon"):
+                    br.close_daemon()
 
 
 # ---------------------------------------------------------------- main

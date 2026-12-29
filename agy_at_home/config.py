@@ -135,6 +135,8 @@ def set_config_value(key: str, value: str, path: Path | None = None, update_env:
             new_lines.append(line)
     if not replaced:
         new_lines.append(f"{key}={value}")
+    if key == "AGY_AT_HOME_EFFORT":
+        value = value.strip().lower()
     write_private(target, "\n".join(new_lines) + "\n")
     if update_env:
         os.environ[key] = value

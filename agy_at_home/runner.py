@@ -221,30 +221,27 @@ def close_tab(session: Session) -> None:
             config.debug(f"closed pinned tab of {bsess}")
         except (OSError, subprocess.SubprocessError) as e:
             config.debug(f"close tab via agent-browser: {e}")
-    # Stop the per-session agent-browser daemon only when no other active turn shares this cwd.
-    target_cwd = os.path.realpath(session.cwd)
+    # Stop the per-session agent-browser daemon only when no other live turn shares this cwd.
     shared = False
-    try:
-        if config.ACTIVE_DIR.is_dir():
-            for marker in config.ACTIVE_DIR.iterdir():
-                if marker.name == session.run_key:
-                    continue
-                try:
-                    other_cwd = marker.read_text().strip()
-                except OSError:
-                    continue
-                if other_cwd and os.path.realpath(other_cwd) == target_cwd:
+    if session.cwd:
+        try:
+            target_cwd = os.path.realpath(session.cwd)
+            for run_key, other_cwd in active_runs().items():
+                if run_key != session.run_key and other_cwd and os.path.realpath(other_cwd) == target_cwd:
                     shared = True
                     break
-    except OSError:
-        shared = False
+        except OSError:
+            shared = False
     if not shared:
         try:
-            subprocess.run(
+            r = subprocess.run(
                 [*agent_browser, "--session", bsess, "--cdp", cdp_port, "close"],
-                capture_output=True, timeout=10, cwd="/tmp", env=env,
+                capture_output=True, text=True, timeout=10, cwd="/tmp", env=env,
             )
-            config.debug(f"closed agent-browser daemon {bsess}")
+            if r.returncode == 0:
+                config.debug(f"closed agent-browser daemon {bsess}")
+            else:
+                config.debug(f"close daemon {bsess} returned {r.returncode}: {(r.stderr or r.stdout).strip()[:160]}")
         except (OSError, subprocess.SubprocessError) as e:
             config.debug(f"close daemon via agent-browser: {e}")
 

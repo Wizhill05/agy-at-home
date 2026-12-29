@@ -106,6 +106,8 @@ class _MenuBrowser:
             return ""
         if args[0] == "click":
             target = args[1]
+            if getattr(self, "fail_click", None) == target:
+                raise RuntimeError(f"detached ref {target}")
             if target == "@e10":
                 self.menu_open = not self.menu_open
             elif target == "@e12":
@@ -121,6 +123,8 @@ class _MenuBrowser:
                     self.menu_open = False
                     if self.show_upgrade_on_level and lvl.lower() == self.show_upgrade_on_level.lower():
                         self.upgrade_open = True
+                    elif getattr(self, "ignore_click_level", False):
+                        pass
                     else:
                         self.selected_level = lvl
                         if not self.drop_suffix_after_pick:
@@ -134,6 +138,9 @@ class TestThinkingSuffixAndModeMatch(unittest.TestCase):
         self.assertEqual(bridge._strip_thinking_level("Neon Low"), "Neon")
         self.assertEqual(bridge._strip_thinking_level("Neon Medium"), "Neon")
         self.assertEqual(bridge._strip_thinking_level("Neon HIGH"), "Neon")
+        self.assertEqual(bridge._strip_thinking_level("Neon, High"), "Neon")
+        self.assertEqual(bridge._strip_thinking_level("Neon · Medium"), "Neon")
+        self.assertEqual(bridge._strip_thinking_level("Neon (High)"), "Neon")
         self.assertEqual(bridge._strip_thinking_level("Deeper analysis medium"), "Deeper analysis")
         self.assertEqual(bridge._strip_thinking_level("Neon"), "Neon")
         self.assertEqual(bridge._strip_thinking_level("Auto"), "Auto")
@@ -161,6 +168,12 @@ class TestThinkingSuffixAndModeMatch(unittest.TestCase):
             br_same = _MenuBrowser(mode="Neon")
             with mock.patch.object(bridge, "log", side_effect=logs.append):
                 bridge._warn_if_mode_switched(br_same, "deep")
+            self.assertEqual(logs, [])
+
+            bridge._PICKED_LABEL = "Code & complex work"
+            br_amp = _MenuBrowser(mode="Code and complex work Medium")
+            with mock.patch.object(bridge, "log", side_effect=logs.append):
+                bridge._warn_if_mode_switched(br_amp, "code")
             self.assertEqual(logs, [])
 
             br_switched = _MenuBrowser(mode="Auto")
@@ -245,6 +258,120 @@ class TestSelectAndProbeThinkingLevel(unittest.TestCase):
             self.assertIsNone(bridge._default_effort())
         with mock.patch.dict(os.environ, {"AGY_AT_HOME_EFFORT": " HIGH "}):
             self.assertEqual(bridge._default_effort(), "high")
+
+    def test_conflicting_suffix_returns_none(self) -> None:
+        br = _MenuBrowser(mode="Neon Low", selected_level="Low")
+        br.ignore_click_level = True
+        self.assertIsNone(bridge._select_thinking_level(br, "high"))
+        self.assertFalse(br.menu_open)
+
+    def test_open_submenu_when_menu_already_open(self) -> None:
+        br = _MenuBrowser(selected_level="Low")
+        br.menu_open = True
+        self.assertEqual(bridge._select_thinking_level(br, "high"), "High")
+        self.assertFalse(br.menu_open)
+
+    def test_open_submenu_transient_click_error_returns_none(self) -> None:
+        br = _MenuBrowser(selected_level="Low")
+        br.fail_click = "@e10"
+        self.assertIsNone(bridge._select_thinking_level(br, "medium"))
+
+    def test_select_mode_strips_thinking_suffix_from_codename(self) -> None:
+        picker = 'button "Open mode picker, currently Auto" [expanded=false, ref=e1]'
+        menu = '\n'.join([
+            'button "Open mode picker, currently Auto" [expanded=true, ref=e1]',
+            'menuitemradio "Deeper analysis 4 Krypton High" [checked=false, ref=e2]',
+        ])
+        closed = 'button "Open mode picker, currently Krypton High" [expanded=false, ref=e1]'
+
+        class _CodenameBr:
+            def __init__(self) -> None:
+                self.step = 0
+                self.commands: list[tuple[str, ...]] = []
+
+            def ref(self, pattern: str, tries: int = 10) -> str:
+                return "@e1"
+
+            def eval(self, js: str):
+                return None
+
+            def run(self, *args: str, check: bool = True, timeout: int = 60) -> str:
+                self.commands.append(args)
+                if args[:2] == ("click", "@e1"):
+                    self.step = 1
+                elif args[:2] == ("click", "@e2"):
+                    self.step = 2
+                elif args[:2] == ("snapshot", "-i"):
+                    return (picker, menu, closed)[self.step]
+                return ""
+
+        ok, picked, upgrade = bridge._select_mode(_CodenameBr(), "Deeper analysis")
+        self.assertTrue(ok)
+        self.assertEqual(picked, "Krypton High")
+        self.assertFalse(upgrade)
+
+    def test_probe_account_restores_ampersand_and_closes_daemon_on_close_tabs_error(self) -> None:
+        class _ProbeBr:
+            def __init__(self, initial: str, fail_deep: bool = False, fail_close_tabs: bool = False) -> None:
+                self.initial = initial
+                self.fail_deep = fail_deep
+                self.fail_close_tabs = fail_close_tabs
+                self.daemon_closed = 0
+                self.selected: list[str] = []
+
+            def open_tab(self, url: str) -> None:
+                pass
+
+            def wait_fn(self, js: str, timeout_ms: int) -> None:
+                pass
+
+            def try_ref(self, pattern: str, tries: int = 2, delay: float = 0.5):
+                return "@e1" if "Open mode picker" in pattern else None
+
+            def run(self, *args: str, check: bool = True, timeout: int = 60) -> str:
+                if args[:2] == ("get", "url"):
+                    return "https://gemini.google.com/u/0/app"
+                if args[:2] == ("snapshot", "-i"):
+                    return f'button "Open mode picker, currently {self.initial}" [ref=e1]'
+                return ""
+
+            def close_tabs(self) -> None:
+                if self.fail_close_tabs:
+                    raise RuntimeError("close_tabs timeout")
+
+            def close_daemon(self) -> None:
+                self.daemon_closed += 1
+
+        # 1. Restores "Code and complex work" (vs "Code & complex work") without falling back to Auto
+        br1 = _ProbeBr("Code and complex work Medium")
+        def _fake_sel(br, want, alias=None):
+            br.selected.append(want)
+            return True, want, False
+
+        with mock.patch.object(bridge, "ensure_browser"), \
+             mock.patch.object(bridge, "Browser", return_value=br1), \
+             mock.patch.object(bridge, "wait_page_loaded"), \
+             mock.patch.object(bridge, "check_account", return_value="u@example.com"), \
+             mock.patch.object(bridge, "_select_mode", side_effect=_fake_sel), \
+             mock.patch.object(bridge, "_probe_thinking_levels", return_value=["low", "high"]), \
+             mock.patch.object(bridge, "find_task_toggle", return_value=None):
+            res = bridge.probe_account()
+        self.assertEqual(res["thinking_levels"], ["low", "high"])
+        self.assertEqual(br1.selected[-1], "Code & complex work")
+        self.assertEqual(br1.daemon_closed, 1)
+
+        # 2. Calls close_daemon() even when close_tabs() raises RuntimeError
+        br2 = _ProbeBr("Auto", fail_close_tabs=True)
+        with mock.patch.object(bridge, "ensure_browser"), \
+             mock.patch.object(bridge, "Browser", return_value=br2), \
+             mock.patch.object(bridge, "wait_page_loaded"), \
+             mock.patch.object(bridge, "check_account", return_value="u@example.com"), \
+             mock.patch.object(bridge, "_select_mode", return_value=(False, "Auto", False)), \
+             mock.patch.object(bridge, "_probe_thinking_levels", return_value=[]), \
+             mock.patch.object(bridge, "find_task_toggle", return_value=None):
+            with self.assertRaises(RuntimeError):
+                bridge.probe_account()
+        self.assertEqual(br2.daemon_closed, 1)
 
 
 class TestDaemonCleanup(unittest.TestCase):
@@ -352,7 +479,7 @@ class TestDaemonCleanup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             active = Path(td) / "active"
             active.mkdir()
-            (active / "200-agyh-shared2").write_text("/tmp/proj")
+            (active / f"{os.getpid()}-agyh-shared2").write_text("/tmp/proj")
             with mock.patch.object(runner.config, "child_env", return_value={}), \
                  mock.patch.object(runner.config, "ACTIVE_DIR", active), \
                  mock.patch.object(runner.subprocess, "run") as mrun:
@@ -360,6 +487,24 @@ class TestDaemonCleanup(unittest.TestCase):
 
         self.assertEqual(mrun.call_count, 1)
         self.assertEqual(mrun.call_args_list[0][0][0][-3:], ["--pin-tab", "tab", "close"])
+
+    def test_runner_close_tab_reaps_stale_marker_and_stops_daemon(self) -> None:
+        sess = runner.Session(id="agyh-stale1", cwd="/tmp/proj", chat=None)
+        sess.run_key = f"{os.getpid()}-agyh-stale1"
+        with tempfile.TemporaryDirectory() as td:
+            active = Path(td) / "active"
+            active.mkdir()
+            stale = active / "999999999-agyh-dead"
+            stale.write_text("/tmp/proj")
+            with mock.patch.object(runner.config, "child_env", return_value={}), \
+                 mock.patch.object(runner.config, "ACTIVE_DIR", active), \
+                 mock.patch.object(runner.subprocess, "run") as mrun:
+                mrun.return_value = subprocess.CompletedProcess([], 0, "", "")
+                runner.close_tab(sess)
+            self.assertFalse(stale.exists())
+
+        self.assertEqual(mrun.call_count, 2)
+        self.assertEqual(mrun.call_args_list[1][0][0][-1], "close")
 
     def test_runner_close_tab_handles_bad_agent_browser_quotes(self) -> None:
         sess = runner.Session(id="agyh-badquote", cwd="/tmp/proj", chat=None)
@@ -465,9 +610,13 @@ class TestEffortConfigAndCLI(unittest.TestCase):
 
     def test_install_sh_syntax_and_no_gnu_sed_i(self) -> None:
         inst = Path(__file__).resolve().parent.parent / "install.sh"
+        text = inst.read_text()
         r = subprocess.run(["sh", "-n", str(inst)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("sed -i", inst.read_text())
+        self.assertNotIn("sed -i", text)
+        self.assertNotIn("agy-sb.$$", text)
+        self.assertIn("mktemp", text)
+        self.assertIn("TMP_SB", text)
 
 
 if __name__ == "__main__":
