@@ -61,6 +61,9 @@ VALID_MODELS = ("best", "deep", "fast", "auto", "code")
 FALLBACK_MODEL = "best"
 _raw_model = os.environ.get("AGY_AT_HOME_MODEL", FALLBACK_MODEL).strip().lower()
 DEFAULT_MODEL = _raw_model if _raw_model in VALID_MODELS else FALLBACK_MODEL
+VALID_EFFORTS = ("low", "medium", "high")
+_raw_effort = os.environ.get("AGY_AT_HOME_EFFORT", "").strip().lower()
+DEFAULT_EFFORT = _raw_effort if _raw_effort in VALID_EFFORTS else ""
 CDP_PORT = os.environ.get("AGY_AT_HOME_CDP_PORT", "9226")
 AGENT_BROWSER = shlex.split(os.environ.get("AGY_AT_HOME_AGENT_BROWSER", "agent-browser"))
 
@@ -132,12 +135,18 @@ def set_config_value(key: str, value: str, path: Path | None = None, update_env:
             new_lines.append(line)
     if not replaced:
         new_lines.append(f"{key}={value}")
+    if key == "AGY_AT_HOME_EFFORT":
+        value = value.strip().lower()
     write_private(target, "\n".join(new_lines) + "\n")
     if update_env:
         os.environ[key] = value
         if key == "AGY_AT_HOME_MODEL" and value in VALID_MODELS:
             global DEFAULT_MODEL
             DEFAULT_MODEL = value
+        elif key == "AGY_AT_HOME_EFFORT":
+            global DEFAULT_EFFORT
+            v = value.strip().lower()
+            DEFAULT_EFFORT = v if v in VALID_EFFORTS else ""
     return target
 
 
@@ -166,6 +175,9 @@ def unset_config_value(key: str, path: Path | None = None, update_env: bool = Tr
         if key == "AGY_AT_HOME_MODEL":
             global DEFAULT_MODEL
             DEFAULT_MODEL = FALLBACK_MODEL
+        elif key == "AGY_AT_HOME_EFFORT":
+            global DEFAULT_EFFORT
+            DEFAULT_EFFORT = ""
     return removed
 
 
@@ -190,6 +202,12 @@ def current_default_model() -> str:
     return raw if raw in VALID_MODELS else FALLBACK_MODEL
 
 
+def current_default_effort() -> str | None:
+    """The default thinking effort as the config file says now (see child_env); None if unset or invalid."""
+    raw = child_env().get("AGY_AT_HOME_EFFORT", "").strip().lower()
+    return raw if raw in VALID_EFFORTS else None
+
+
 DOCUMENTED_KEYS: tuple[tuple[str, str], ...] = (
     ("AGY_AT_HOME_PATH", ""),
     ("AGY_AT_HOME_SERVER_UNIT", "agy-at-home-server"),
@@ -211,6 +229,7 @@ DOCUMENTED_KEYS: tuple[tuple[str, str], ...] = (
     ("AGY_AT_HOME_STRIP_PROXY", ""),
     ("AGY_AT_HOME_SKIP_SERVER_CHECK", ""),
     ("AGY_AT_HOME_MODEL", "best"),
+    ("AGY_AT_HOME_EFFORT", ""),
     ("AGY_AT_HOME_TIMEOUT", "3600"),
     ("AGY_AT_HOME_WINDOW", "0"),
     ("AGY_AT_HOME_PAGE_WAIT", "60"),

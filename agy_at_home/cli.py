@@ -99,6 +99,8 @@ def _cmd_ask(argv: list[str]) -> int:
     p.add_argument("-C", dest="cwd", default=".", help="project folder (default: current directory)")
     p.add_argument("-m", "--model", choices=config.VALID_MODELS, default=None,
                    help=f"model to use (default: {config.DEFAULT_MODEL}, or the continued session's model)")
+    p.add_argument("-e", "--effort", choices=config.VALID_EFFORTS, default=None,
+                   help="thinking level: low, medium, or high")
     p.add_argument("-c", "--continue", dest="cont", action="store_true",
                    help="continue the last ask session for this folder")
     p.add_argument("--chat", action="store_true", help="turn off Task mode")
@@ -148,9 +150,18 @@ def _cmd_ask(argv: list[str]) -> int:
             session = runner.Session.load(prev_sid, cwd)
     if session is None:
         sid = "agyh-" + uuid.uuid4().hex[:12]
-        session = runner.Session(id=sid, cwd=cwd, model=args.model or config.DEFAULT_MODEL, started=False)
-    elif args.model is not None:
-        session.model = args.model
+        session = runner.Session(
+            id=sid,
+            cwd=cwd,
+            model=args.model or config.current_default_model(),
+            effort=args.effort or config.current_default_effort(),
+            started=False,
+        )
+    else:
+        if args.model is not None:
+            session.model = args.model
+        if args.effort is not None:
+            session.effort = args.effort
 
     session.task = not args.chat
     session.window = args.window
@@ -159,30 +170,38 @@ def _cmd_ask(argv: list[str]) -> int:
 
     sink = TerminalSink(quiet=args.quiet)
 
-    async def _run_with_sigint() -> str:
+    async def _run_with_signals() -> str:
         loop = asyncio.get_running_loop()
-        interrupted = False
+        interrupted_sig: int | None = None
 
-        def _on_sigint() -> None:
-            nonlocal interrupted
-            interrupted = True
-            runner.cancel(session)
+        def _make_handler(sig: int):
+            def _on_sig() -> None:
+                nonlocal interrupted_sig
+                interrupted_sig = sig
+                runner.cancel(session)
+            return _on_sig
 
-        try:
-            loop.add_signal_handler(signal.SIGINT, _on_sigint)
-        except NotImplementedError:
-            pass
-        try:
-            res = await runner.run_turn(session, text, sink)
-            return "cancelled" if interrupted else res
-        finally:
+        installed: list[int] = []
+        for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                loop.remove_signal_handler(signal.SIGINT)
+                loop.add_signal_handler(sig, _make_handler(sig))
+                installed.append(sig)
             except NotImplementedError:
                 pass
+        try:
+            res = await runner.run_turn(session, text, sink)
+            if interrupted_sig == signal.SIGTERM:
+                return "terminated"
+            return "cancelled" if interrupted_sig is not None else res
+        finally:
+            for sig in installed:
+                try:
+                    loop.remove_signal_handler(sig)
+                except NotImplementedError:
+                    pass
 
     try:
-        stop_reason = asyncio.run(_run_with_sigint())
+        stop_reason = asyncio.run(_run_with_signals())
     except KeyboardInterrupt:
         runner.cancel(session)
         runner.close_tab(session)
@@ -190,6 +209,8 @@ def _cmd_ask(argv: list[str]) -> int:
 
     if stop_reason == "cancelled":
         return 130
+    if stop_reason == "terminated":
+        return 143
     if sink.exit_code == 0:
         config.write_private(last_file, session.id)
     return sink.exit_code
@@ -296,7 +317,7 @@ HELP_STATUS = """Usage:
 
 Show a fast one-screen overview of AGY at Home: version, setup progress, MCP server
 unit and local health, public URL and tunnel state, browser, Google account, model,
-and connector name. Never makes a live Gemini call and never asks for sudo.
+effort, and connector name. Never makes a live Gemini call and never asks for sudo.
 
 Options:
   --json    output machine-readable JSON (for scripts and coding agents)
@@ -340,6 +361,7 @@ Options:
   -C DIR                project folder (default: current directory)
   -m, --model MODEL     model: best, deep, fast, auto, or code (default: AGY_AT_HOME_MODEL / best;
                         best = Neon on a paid plan, Auto otherwise, checked every chat)
+  -e, --effort LEVEL    thinking level: low, medium, or high (default: AGY_AT_HOME_EFFORT)
   -c, --continue        continue the last ask session for this folder
   --chat                turn off Task mode (Task mode is on by default)
   --window MIN          minutes to keep the chat open for follow-ups (default: 0)
@@ -387,6 +409,7 @@ agent-browser and exchanges questions/answers via .agy-at-home/ files.
 Options:
   -C DIR                project folder (default: current directory)
   --model MODEL         model: deep, fast, code, or auto
+  --effort LEVEL        thinking level: low, medium, or high
   --task                enable Task mode
   --new                 start a new chat even if a session is open
   --window MIN          keep chat open for MIN minutes (0 = one-shot)

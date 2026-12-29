@@ -72,6 +72,10 @@
 # Accounts without a paid Google AI plan only have auto.
 #AGY_AT_HOME_MODEL=best
 
+# Default thinking level for `ask` and `acp` when -e/--effort is not given: low, medium, or high.
+# Leave unset to keep whatever thinking level the web app currently has selected.
+#AGY_AT_HOME_EFFORT=
+
 # Seconds to wait for an answer (default: 3600).
 #AGY_AT_HOME_TIMEOUT=3600
 
